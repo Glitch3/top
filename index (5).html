@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Top ten</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root { --bg: #fff; --fg: #000; --dim: rgba(0,0,0,.45); color-scheme: light; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--fg); font: 400 1rem/1.5 "Geist", system-ui, sans-serif; }
+  main { max-width: 32rem; margin: 0 auto; padding: 4rem 1.5rem; }
+  h1 { font-weight: 600; font-size: 1.5rem; letter-spacing: -0.02em; margin-bottom: 1.5rem; }
+
+  nav { display: flex; flex-wrap: wrap; gap: 1.25rem; margin-bottom: 2rem; }
+  nav button, .login, .logout {
+    font: inherit; background: none; border: none; color: var(--dim); cursor: pointer; padding: 0;
+  }
+  nav button[aria-pressed="true"] { color: var(--fg); text-decoration: underline; text-underline-offset: 4px; }
+  .login { color: var(--fg); border: 1px solid var(--fg); padding: .5rem 1rem; }
+  .logout { margin-top: 3rem; font-size: .875rem; }
+  button:focus-visible, a:focus-visible { outline: 2px solid var(--fg); outline-offset: 3px; }
+
+  ul { list-style: none; }
+  li { display: flex; gap: .9rem; align-items: baseline; padding: .45rem 0; }
+  li::before {
+    content: ""; flex: none; width: .45rem; height: .45rem; border-radius: 50%;
+    background: var(--fg); transform: translateY(-.1rem);
+  }
+  li a { color: inherit; text-decoration: none; }
+  li a:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .artist { color: var(--dim); }
+  .msg { color: var(--dim); }
+
+  @media (prefers-reduced-motion: no-preference) {
+    li { animation: slide .35s ease-out both; animation-delay: calc(var(--i) * 60ms); }
+    li::before { animation: pop .35s cubic-bezier(.3,1.6,.5,1) both; animation-delay: calc(var(--i) * 60ms); }
+    @keyframes slide { from { opacity: 0; transform: translateX(-6px); } }
+    @keyframes pop { from { transform: translateY(-.1rem) scale(0); } }
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Top ten</h1>
+  <nav id="nav"></nav>
+  <div id="out"></div>
+</main>
+
+<script>
+const CLIENT_ID = "c715709ab0364738bc47ad75f7f015b9";
+const REDIRECT_URI = location.origin + location.pathname;
+const SCOPES = "user-top-read user-read-recently-played";
+
+// Day and week come from your last 50 plays; month and year use Spotify's top-tracks ranges.
+const RANGES = [
+  { id: "day",   label: "Day",   recent: 1 },
+  { id: "week",  label: "Week",  recent: 7 },
+  { id: "month", label: "Month", top: "short_term" },
+  { id: "year",  label: "Year",  top: "long_term" },
+];
+let current = "week";
+const $ = (id) => document.getElementById(id);
+
+// ---------- Auth (PKCE) ----------
+function randomString(n) {
+  const c = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  return Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => c[b % c.length]).join("");
+}
+async function challenge(v) {
+  const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(v));
+  return btoa(String.fromCharCode(...new Uint8Array(h))).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+}
+async function login() {
+  const v = randomString(64);
+  sessionStorage.setItem("pkce_verifier", v);
+  location = "https://accounts.spotify.com/authorize?" + new URLSearchParams({
+    response_type: "code", client_id: CLIENT_ID, scope: SCOPES, redirect_uri: REDIRECT_URI,
+    code_challenge_method: "S256", code_challenge: await challenge(v),
+  });
+}
+async function requestToken(body) {
+  const res = await fetch("https://accounts.spotify.com/api/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: CLIENT_ID, ...body }),
+  });
+  const d = await res.json();
+  if (!res.ok) throw new Error(d.error_description || d.error);
+  const prev = JSON.parse(localStorage.getItem("spotify_token") || "{}");
+  localStorage.setItem("spotify_token", JSON.stringify({
+    access_token: d.access_token,
+    refresh_token: d.refresh_token || prev.refresh_token,
+    scope: d.scope || prev.scope || "",
+    expires_at: Date.now() + (d.expires_in - 60) * 1000,
+  }));
+  return d.access_token;
+}
+async function getToken() {
+  const t = JSON.parse(localStorage.getItem("spotify_token") || "null");
+  if (!t) return null;
+  // Older logins won't have the recently-played permission; make them log in again.
+  if (!t.scope.includes("user-read-recently-played")) { logout(false); return null; }
+  if (Date.now() < t.expires_at) return t.access_token;
+  try { return await requestToken({ grant_type: "refresh_token", refresh_token: t.refresh_token }); }
+  catch { logout(false); return null; }
+}
+function logout(rerender = true) {
+  localStorage.removeItem("spotify_token");
+  if (rerender) start();
+}
+async function api(path) {
+  const token = await getToken();
+  if (!token) throw new Error("login");
+  const res = await fetch("https://api.spotify.com/v1" + path, { headers: { Authorization: "Bearer " + token } });
+  if (res.status === 401) { logout(false); throw new Error("login"); }
+  if (res.status === 403) throw new Error("Spotify blocked this request. Add your account under User Management in the developer dashboard.");
+  if (!res.ok) throw new Error("Spotify error " + res.status + ".");
+  return res.json();
+}
+
+// ---------- Data ----------
+async function getTracks(range) {
+  if (range.top) {
+    const d = await api(`/me/top/tracks?limit=10&time_range=${range.top}`);
+    return d.items;
+  }
+  const d = await api("/me/player/recently-played?limit=50");
+  const cutoff = Date.now() - range.recent * 86400000;
+  const counts = new Map();
+  for (const item of d.items) {
+    if (new Date(item.played_at).getTime() < cutoff) continue;
+    const id = item.track.id;
+    if (!counts.has(id)) counts.set(id, { track: item.track, plays: 0 });
+    counts.get(id).plays++;
+  }
+  return [...counts.values()].sort((a, b) => b.plays - a.plays).slice(0, 10).map((x) => x.track);
+}
+
+// ---------- UI ----------
+const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+
+function showLogin(msg) {
+  $("nav").innerHTML = "";
+  $("out").innerHTML = (msg ? `<p class="msg">${esc(msg)}</p><br>` : "") ;
+  const b = document.createElement("button");
+  b.className = "login"; b.textContent = "Log in with Spotify"; b.onclick = login;
+  $("out").append(b);
+}
+
+function showNav() {
+  $("nav").innerHTML = "";
+  for (const r of RANGES) {
+    const b = document.createElement("button");
+    b.textContent = r.label;
+    b.setAttribute("aria-pressed", r.id === current);
+    b.onclick = () => { current = r.id; showNav(); load(); };
+    $("nav").append(b);
+  }
+}
+
+async function load() {
+  $("out").innerHTML = `<p class="msg">Loading…</p>`;
+  try {
+    const tracks = await getTracks(RANGES.find((r) => r.id === current));
+    $("out").innerHTML = tracks.length
+      ? "<ul>" + tracks.map((t, i) => `
+          <li style="--i:${i}">
+            <span><a href="${t.external_urls.spotify}" target="_blank" rel="noopener">${esc(t.name)}</a>
+            <span class="artist">${esc(t.artists.map((a) => a.name).join(", "))}</span></span>
+          </li>`).join("") + "</ul>"
+      : `<p class="msg">No plays in this range yet.</p>`;
+    const out = document.createElement("button");
+    out.className = "logout"; out.textContent = "Log out"; out.onclick = () => logout();
+    $("out").append(out);
+  } catch (e) {
+    if (e.message === "login") return showLogin();
+    $("out").innerHTML = `<p class="msg">${esc(e.message)}</p>`;
+  }
+}
+
+async function start() {
+  if (CLIENT_ID.startsWith("PASTE")) {
+    $("out").innerHTML = `<p class="msg">Add your Spotify Client ID to CLIENT_ID in the script.</p>`;
+    return;
+  }
+  const p = new URLSearchParams(location.search);
+  if (p.get("error")) { history.replaceState({}, "", REDIRECT_URI); return showLogin("Login was cancelled."); }
+  if (p.get("code")) {
+    try {
+      await requestToken({
+        grant_type: "authorization_code", code: p.get("code"),
+        redirect_uri: REDIRECT_URI, code_verifier: sessionStorage.getItem("pkce_verifier"),
+      });
+    } catch (e) { history.replaceState({}, "", REDIRECT_URI); return showLogin("Login failed: " + e.message); }
+    sessionStorage.removeItem("pkce_verifier");
+    history.replaceState({}, "", REDIRECT_URI);
+  }
+  if (!(await getToken())) return showLogin();
+  showNav();
+  load();
+}
+start();
+</script>
+</body>
+</html>
